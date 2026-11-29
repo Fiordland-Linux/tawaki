@@ -77,22 +77,20 @@ pub fn installed_ids() -> HashSet<String> {
         .collect()
 }
 
-fn read_cache(path: &Path, key: &[String]) -> Option<Vec<App>> {
-    let idx: Index = serde_json::from_slice(&fsx::read_limited(path, MAX_INDEX)?).ok()?;
-    (idx.key == key).then(|| idx.apps.into_iter().filter(sane).collect())
+fn read_index(path: &Path) -> Option<Index> {
+    serde_json::from_slice(&fsx::read_limited(path, MAX_INDEX)?).ok()
 }
 
 pub fn load() -> &'static [App] {
     static APPS: OnceLock<Vec<App>> = OnceLock::new();
-    APPS.get_or_init(build)
+    APPS.get_or_init(|| build_from(&sources(), cache_path().as_deref()))
 }
 
-fn build() -> Vec<App> {
-    let srcs = sources();
+fn build_from(srcs: &[(String, PathBuf, String)], path: Option<&Path>) -> Vec<App> {
     let key: Vec<String> = srcs.iter().map(|(n, _, c)| format!("{n}={c}")).collect();
-    let path = cache_path();
-    if let Some(apps) = path.as_deref().and_then(|p| read_cache(p, &key)) {
-        return apps;
+    let old = path.and_then(read_index);
+    if let Some(idx) = old.as_ref().filter(|i| i.key == key) {
+        return idx.apps.iter().filter(|a| sane(a)).cloned().collect();
     }
     let parsed = std::thread::scope(|s| {
         let hs: Vec<_> = srcs
@@ -103,20 +101,29 @@ fn build() -> Vec<App> {
             .map(|h| h.join().ok().flatten())
             .collect::<Vec<_>>()
     });
-    let complete = parsed.iter().all(Option::is_some);
-    let apps = parsed
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(sane)
-        .collect();
-    if !complete {
-        eprintln!("Some Flatpak catalogues could not be read. Refresh AppStream and retry.");
+    let mut apps = vec![];
+    let mut failed = vec![];
+    for ((name, _, _), got) in srcs.iter().zip(parsed) {
+        match got {
+            Some(list) => apps.extend(list),
+            None => {
+                failed.push(name.as_str());
+                let kept = old.iter().flat_map(|i| &i.apps);
+                apps.extend(kept.filter(|a| a.remote == *name).cloned());
+            }
+        }
+    }
+    apps.retain(sane);
+    if !failed.is_empty() {
+        eprintln!(
+            "  couldn't read the Flatpak catalogue for {}, using the last complete copy. Refresh AppStream and retry.",
+            failed.join(", ")
+        );
         return apps;
     }
     let idx = Index { key, apps };
     if let (Some(p), Ok(bytes)) = (path, serde_json::to_vec(&idx)) {
-        let _ = fsx::write_atomic(&p, &bytes);
+        let _ = fsx::write_atomic(p, &bytes);
     }
     idx.apps
 }
@@ -320,6 +327,64 @@ mod tests {
         assert_eq!(sane_apps.len(), 1);
     }
 
+    fn src(name: &str, xml: &Path, commit: &str) -> (String, PathBuf, String) {
+        (name.to_string(), xml.to_path_buf(), commit.to_string())
+    }
+
+    fn ids(apps: &[App]) -> Vec<(String, String)> {
+        let mut v: Vec<(String, String)> = apps
+            .iter()
+            .map(|a| (a.remote.clone(), a.id.clone()))
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn truncated_catalogue_keeps_last_complete_index() {
+        let d = fsx::test_dir("trunc");
+        let cache = d.join("flatpak-index.json");
+        let flathub = d.join("flathub.xml");
+        let other = d.join("other.xml");
+        std::fs::write(&flathub, XML).unwrap();
+        std::fs::write(&other, XML.replace("firefox", "thunderbird")).unwrap();
+        let good = build_from(&[src("flathub", &flathub, "/c1")], Some(&cache));
+        assert_eq!(
+            ids(&good),
+            [("flathub".into(), "org.mozilla.firefox".into())]
+        );
+        let saved = std::fs::read(&cache).unwrap();
+
+        let cut = XML.len() / 2;
+        std::fs::write(&flathub, &XML[..cut]).unwrap();
+        let apps = build_from(&[src("flathub", &flathub, "/c2")], Some(&cache));
+        assert_eq!(ids(&apps), ids(&good));
+        assert_eq!(std::fs::read(&cache).unwrap(), saved);
+
+        let both = [src("flathub", &flathub, "/c3"), src("other", &other, "/o1")];
+        let apps = build_from(&both, Some(&cache));
+        assert_eq!(
+            ids(&apps),
+            [
+                ("flathub".into(), "org.mozilla.firefox".into()),
+                ("other".into(), "org.mozilla.thunderbird".into())
+            ]
+        );
+        assert_eq!(std::fs::read(&cache).unwrap(), saved);
+
+        let fresh = d.join("fresh.json");
+        assert!(build_from(&[src("flathub", &flathub, "/c2")], Some(&fresh)).is_empty());
+        assert!(!fresh.exists());
+
+        std::fs::write(&flathub, XML).unwrap();
+        let apps = build_from(&both, Some(&cache));
+        assert_eq!(apps.len(), 2);
+        assert_eq!(
+            read_index(&cache).unwrap().key,
+            ["flathub=/c3", "other=/o1"]
+        );
+    }
+
     #[test]
     fn poisoned_cache_is_filtered_or_ignored() {
         let d = fsx::test_dir("idx");
@@ -345,11 +410,19 @@ mod tests {
             ],
         };
         fsx::write_atomic(&p, &serde_json::to_vec(&idx).unwrap()).unwrap();
-        let apps = read_cache(&p, &["flathub=/c1".to_string()]).unwrap();
+        let missing = d.join("missing.xml");
+        let apps = build_from(&[src("flathub", &missing, "/c1")], Some(&p));
         assert_eq!(apps.len(), 1);
         assert_eq!(apps[0].id, "org.a.Good");
-        assert!(read_cache(&p, &["flathub=/c2".to_string()]).is_none());
-        std::fs::write(d.join("junk.json"), b"{not json").unwrap();
-        assert!(read_cache(&d.join("junk.json"), &[]).is_none());
+        let xml = d.join("appstream.xml");
+        std::fs::write(&xml, XML).unwrap();
+        let apps = build_from(&[src("flathub", &xml, "/c2")], Some(&p));
+        let ids: Vec<&str> = apps.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, ["org.mozilla.firefox"]);
+        let junk = d.join("junk.json");
+        std::fs::write(&junk, b"{not json").unwrap();
+        let apps = build_from(&[src("flathub", &xml, "/c1")], Some(&junk));
+        assert_eq!(apps.len(), 1);
+        assert_eq!(read_index(&junk).unwrap().key, ["flathub=/c1"]);
     }
 }
