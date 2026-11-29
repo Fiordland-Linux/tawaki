@@ -10,6 +10,7 @@ StartLimitBurst=6
 Type=oneshot
 Restart=on-failure
 RestartSec=2min
+TimeoutStartSec=15min
 Nice=19
 IOSchedulingClass=idle
 ExecStart=/usr/bin/flatpak remote-add --system --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo

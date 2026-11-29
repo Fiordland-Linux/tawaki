@@ -86,6 +86,10 @@ pub fn load() -> &'static [App] {
     APPS.get_or_init(|| build_from(&sources(), cache_path().as_deref()))
 }
 
+pub fn has_catalogue() -> bool {
+    !sources().is_empty()
+}
+
 fn build_from(srcs: &[(String, PathBuf, String)], path: Option<&Path>) -> Vec<App> {
     let key: Vec<String> = srcs.iter().map(|(n, _, c)| format!("{n}={c}")).collect();
     let old = path.and_then(read_index);

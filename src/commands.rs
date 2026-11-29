@@ -130,6 +130,7 @@ pub fn install(cfg: &Config, names: &[String], from: Option<Source>, yes: bool) 
             .collect::<Vec<_>>()
             .join(", ")
     ));
+    flatpak::warn_if_no_catalogue(&order);
     let results = pick_all(cfg, resolve_all(cfg, names, &order));
     let width = names.iter().map(|n| n.len()).max().unwrap_or(0);
 
@@ -522,6 +523,7 @@ pub fn search(cfg: &Config, query: &[String], from: Option<Source>, json: bool) 
         Some(s) => vec![s],
         None => cfg.priority.clone(),
     };
+    flatpak::warn_if_no_catalogue(&order);
     let key = norm(&query.join(""));
     let mut results: Vec<(Source, Vec<Candidate>)> = std::thread::scope(|s| {
         let hs: Vec<_> = order

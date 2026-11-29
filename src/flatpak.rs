@@ -10,6 +10,12 @@ pub fn available() -> bool {
     sys::has("flatpak")
 }
 
+pub fn warn_if_no_catalogue(order: &[Source]) {
+    if order.contains(&Source::Flatpak) && available() && !fpindex::has_catalogue() {
+        ui::warn("Flatpak apps aren't searched yet because the Flathub catalogue hasn't downloaded. It refreshes in the background, or run: flatpak update --appstream");
+    }
+}
+
 pub fn valid_id(id: &str) -> bool {
     if id.is_empty() || id.len() > 255 {
         return false;
