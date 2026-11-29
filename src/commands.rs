@@ -117,11 +117,38 @@ fn pick_all(cfg: &Config, results: Vec<Found>) -> Vec<(Found, Option<(Candidate,
     })
 }
 
-pub fn install(cfg: &Config, names: &[String], from: Option<Source>, yes: bool) -> Result<()> {
+pub fn usable_sources(
+    priority: &[Source],
+    from: Option<Source>,
+    aur: std::result::Result<(), &str>,
+) -> Result<Vec<Source>> {
     let order: Vec<Source> = match from {
         Some(s) => vec![s],
-        None => cfg.priority.clone(),
+        None => priority.to_vec(),
     };
+    let Err(why) = aur else {
+        return Ok(order);
+    };
+    if from == Some(Source::Aur) {
+        bail!("can't use the AUR: {why}");
+    }
+    if order.contains(&Source::Aur) {
+        ui::warn(&format!("skipping the AUR: {why}"));
+    }
+    Ok(order.into_iter().filter(|s| *s != Source::Aur).collect())
+}
+
+fn sources_for(cfg: &Config, from: Option<Source>) -> Result<Vec<Source>> {
+    let aur = aur::builder(cfg);
+    usable_sources(
+        &cfg.priority,
+        from,
+        aur.as_ref().map(|_| ()).map_err(String::as_str),
+    )
+}
+
+pub fn install(cfg: &Config, names: &[String], from: Option<Source>, yes: bool) -> Result<()> {
+    let order = sources_for(cfg, from)?;
     ui::info(&format!(
         "Searching {}...",
         order
@@ -188,6 +215,11 @@ pub fn install(cfg: &Config, names: &[String], from: Option<Source>, yes: bool) 
     }
     if plan.iter().any(|(_, c)| c.source == Source::Aur) {
         ui::warn("AUR packages are community-made build scripts, review them if you're unsure");
+        if aur::builder(cfg) == Ok(aur::Builder::Makepkg) {
+            ui::warn(
+                "no AUR helper found, building with makepkg (AUR-only dependencies won't be resolved)",
+            );
+        }
     }
     if !yes && !ui::confirm("Proceed with installation?", true) {
         bail!("cancelled");
@@ -429,11 +461,18 @@ pub fn update(cfg: &Config, yes: bool) -> Result<()> {
         ui::info(&ui::green("Everything is up to date."));
         return Ok(());
     }
+    let run_aur = a.is_some_and(|n| n > 0)
+        && match aur::builder(cfg) {
+            Ok(_) => true,
+            Err(why) => {
+                ui::warn(&format!("skipping AUR updates: {why}"));
+                false
+            }
+        };
     if !yes && !ui::confirm("Update now?", true) {
         bail!("cancelled");
     }
     let run_pacman = p != Some(0);
-    let run_aur = a.is_some_and(|n| n > 0);
     let run_flatpak = f.is_some_and(|n| n > 0);
     if run_pacman || run_aur {
         pacman::require_unlocked()?;
@@ -519,10 +558,7 @@ fn rank(key: &str, c: &Candidate) -> u8 {
 }
 
 pub fn search(cfg: &Config, query: &[String], from: Option<Source>, json: bool) -> Result<()> {
-    let order: Vec<Source> = match from {
-        Some(s) => vec![s],
-        None => cfg.priority.clone(),
-    };
+    let order = sources_for(cfg, from)?;
     flatpak::warn_if_no_catalogue(&order);
     let key = norm(&query.join(""));
     let mut results: Vec<(Source, Vec<Candidate>)> = std::thread::scope(|s| {
@@ -745,6 +781,28 @@ pub fn list(from: Option<Source>, mine: bool, json: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unusable_aur_is_left_out_of_search_and_install() {
+        let all = Source::ALL.to_vec();
+        assert_eq!(usable_sources(&all, None, Ok(())).unwrap(), all);
+        assert_eq!(
+            usable_sources(&all, None, Err("no tools")).unwrap(),
+            [Source::Pacman, Source::Flatpak]
+        );
+        assert_eq!(
+            usable_sources(&all, Some(Source::Flatpak), Err("no tools")).unwrap(),
+            [Source::Flatpak]
+        );
+        assert_eq!(
+            usable_sources(&all, Some(Source::Aur), Ok(())).unwrap(),
+            [Source::Aur]
+        );
+        let err = usable_sources(&all, Some(Source::Aur), Err("no tools"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no tools"), "{err}");
+    }
 
     #[test]
     fn list_gathers_every_source_without_duplicates() {

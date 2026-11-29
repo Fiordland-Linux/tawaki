@@ -279,13 +279,52 @@ pub fn search(query: &[String]) -> Vec<Candidate> {
         .collect()
 }
 
-pub fn helper(cfg: &Config) -> Option<&'static str> {
-    match cfg.aur_helper.as_str() {
-        "none" => None,
-        "paru" => Some("paru"),
-        "yay" => Some("yay"),
-        _ => ["paru", "yay"].into_iter().find(|h| sys::has(h)),
+#[derive(Debug, PartialEq)]
+pub enum Builder {
+    Helper(&'static str),
+    Makepkg,
+}
+
+const BUILD_TOOLS: [&str; 3] = ["makepkg", "git", "fakeroot"];
+
+fn installed_helper(setting: &str, has: &dyn Fn(&str) -> bool) -> Option<&'static str> {
+    let wanted: &[&'static str] = match setting {
+        "none" => &[],
+        "paru" => &["paru"],
+        "yay" => &["yay"],
+        _ => &["paru", "yay"],
+    };
+    wanted.iter().copied().find(|h| has(h))
+}
+
+pub fn choose_builder(
+    setting: &str,
+    euid: u32,
+    has: &dyn Fn(&str) -> bool,
+) -> std::result::Result<Builder, String> {
+    if euid == 0 {
+        return Err("AUR packages can't be built as root, run tawaki as your normal user".into());
     }
+    if let Some(h) = installed_helper(setting, has) {
+        return Ok(Builder::Helper(h));
+    }
+    if matches!(setting, "paru" | "yay") {
+        return Err(format!(
+            "aur_helper is set to {setting} but {setting} isn't installed, install it or set aur_helper to auto"
+        ));
+    }
+    let missing: Vec<&str> = BUILD_TOOLS.into_iter().filter(|t| !has(t)).collect();
+    if missing.is_empty() {
+        return Ok(Builder::Makepkg);
+    }
+    Err(format!(
+        "no AUR helper is installed and building with makepkg needs {}, install base-devel and git (or paru or yay)",
+        missing.join(", ")
+    ))
+}
+
+pub fn builder(cfg: &Config) -> std::result::Result<Builder, String> {
+    choose_builder(&cfg.aur_helper, sys::euid(), &sys::has)
 }
 
 fn check_names(names: &[String]) -> Result<()> {
@@ -463,21 +502,22 @@ fn build_one(name: &str, yes: bool) -> Result<()> {
 
 pub fn install(cfg: &Config, names: &[String], yes: bool) -> Result<()> {
     check_names(names)?;
-    if let Some(h) = helper(cfg) {
-        let mut args = vec!["-S".to_string(), "--aur".into(), "--needed".into()];
-        if yes {
-            args.push("--noconfirm".into());
+    match builder(cfg).map_err(anyhow::Error::msg)? {
+        Builder::Helper(h) => {
+            let mut args = vec!["-S".to_string(), "--aur".into(), "--needed".into()];
+            if yes {
+                args.push("--noconfirm".into());
+            }
+            args.extend(names.iter().cloned());
+            sys::run(h, &args, None)
         }
-        args.extend(names.iter().cloned());
-        return sys::run(h, &args, None);
+        Builder::Makepkg => {
+            for n in names {
+                build_one(n, yes)?;
+            }
+            Ok(())
+        }
     }
-    ui::warn(
-        "no AUR helper found, building with makepkg (AUR-only dependencies won't be resolved)",
-    );
-    for n in names {
-        build_one(n, yes)?;
-    }
-    Ok(())
 }
 
 pub fn newer(local: &[(String, String)], info: &HashMap<String, Pkg>) -> Vec<Outdated> {
@@ -495,12 +535,9 @@ pub fn newer(local: &[(String, String)], info: &HashMap<String, Pkg>) -> Vec<Out
 }
 
 pub fn outdated(cfg: &Config) -> Option<Vec<Outdated>> {
-    if let Some(h) = helper(cfg) {
+    if let Some(h) = installed_helper(&cfg.aur_helper, &sys::has) {
         let out = sys::output(h, ["-Qua"]).or_else(|| Some(String::new()));
         return Some(parse_arrows(out));
-    }
-    if cfg.aur_helper == "none" {
-        return Some(vec![]);
     }
     let local = pacman::foreign_versions();
     if local.is_empty() {
@@ -512,7 +549,7 @@ pub fn outdated(cfg: &Config) -> Option<Vec<Outdated>> {
 }
 
 pub fn update(cfg: &Config, yes: bool) -> Result<()> {
-    let Some(h) = helper(cfg) else {
+    let Builder::Helper(h) = builder(cfg).map_err(anyhow::Error::msg)? else {
         for o in outdated(cfg).unwrap_or_default() {
             ui::info(&format!("Building {} {}", o.name, ui::clean(&o.new)));
             build_one(&o.name, yes)?;
@@ -679,6 +716,43 @@ mod tests {
             pager_argv(Some("less; rm -rf ~")),
             ["less;", "rm", "-rf", "~"]
         );
+    }
+
+    #[test]
+    fn builder_matches_what_is_installed() {
+        let only = |bins: &'static [&'static str]| move |b: &str| bins.contains(&b);
+        let tools = only(&["makepkg", "git", "fakeroot"]);
+        let with_paru = only(&["makepkg", "git", "fakeroot", "paru"]);
+        let with_yay = only(&["yay"]);
+        let bare = only(&["makepkg"]);
+        assert_eq!(choose_builder("auto", 1000, &tools), Ok(Builder::Makepkg));
+        assert_eq!(
+            choose_builder("auto", 1000, &with_paru),
+            Ok(Builder::Helper("paru"))
+        );
+        assert_eq!(
+            choose_builder("auto", 1000, &with_yay),
+            Ok(Builder::Helper("yay"))
+        );
+        assert_eq!(
+            choose_builder("yay", 1000, &with_yay),
+            Ok(Builder::Helper("yay"))
+        );
+        assert_eq!(
+            choose_builder("none", 1000, &with_paru),
+            Ok(Builder::Makepkg)
+        );
+        let missing = choose_builder("paru", 1000, &tools).unwrap_err();
+        assert!(missing.contains("paru isn't installed"), "{missing}");
+        let bare_err = choose_builder("auto", 1000, &bare).unwrap_err();
+        assert!(bare_err.contains("git, fakeroot"), "{bare_err}");
+        assert!(choose_builder("none", 1000, &bare).is_err());
+        assert!(choose_builder("auto", 0, &with_paru)
+            .unwrap_err()
+            .contains("root"));
+        assert_eq!(installed_helper("paru", &tools), None);
+        assert_eq!(installed_helper("none", &with_paru), None);
+        assert_eq!(installed_helper("auto", &with_paru), Some("paru"));
     }
 
     #[test]
