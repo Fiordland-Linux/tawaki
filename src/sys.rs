@@ -5,7 +5,7 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
 pub const SUDO: &str = "/usr/bin/sudo";
-pub const ROOT_ALLOWED: [&str; 3] = ["/usr/bin/pacman", "/usr/bin/rm", "/usr/bin/flatpak"];
+pub const ROOT_ALLOWED: [&str; 2] = ["/usr/bin/pacman", "/usr/bin/rm"];
 
 pub fn clean_path(path: Option<&OsStr>) -> OsString {
     let dirs: Vec<PathBuf> = path
@@ -106,12 +106,24 @@ where
 }
 
 pub fn root_argv<S: AsRef<str>>(prog: &str, args: &[S], euid: u32) -> Result<Vec<String>> {
+    sudo_argv(prog, args, euid, true)
+}
+
+pub fn sudo_argv<S: AsRef<str>>(
+    prog: &str,
+    args: &[S],
+    euid: u32,
+    prompt: bool,
+) -> Result<Vec<String>> {
     if !ROOT_ALLOWED.contains(&prog) {
         bail!("refusing to run {prog} as root");
     }
     let mut argv = vec![];
     if euid != 0 {
         argv.push(SUDO.to_string());
+        if !prompt {
+            argv.push("-n".to_string());
+        }
         argv.push("--".to_string());
     }
     argv.push(prog.to_string());
@@ -122,6 +134,18 @@ pub fn root_argv<S: AsRef<str>>(prog: &str, args: &[S], euid: u32) -> Result<Vec
 pub fn run_root<S: AsRef<str>>(prog: &str, args: &[S]) -> Result<()> {
     let argv = root_argv(prog, args, euid())?;
     run(&argv[0], &argv[1..], None)
+}
+
+pub fn run_root_without_prompt<S: AsRef<str>>(prog: &str, args: &[S]) -> Result<()> {
+    let argv = sudo_argv(prog, args, euid(), false)?;
+    run(&argv[0], &argv[1..], None)
+}
+
+pub fn authenticate() -> Result<()> {
+    if euid() == 0 {
+        return Ok(());
+    }
+    run(SUDO, ["-v"], None)
 }
 
 pub fn parse_euid(status: &str) -> Option<u32> {
@@ -177,6 +201,15 @@ mod tests {
         assert!(root_argv("pacman", &["-Syu"], 1000).is_err());
         assert!(root_argv("/bin/sh", &["-c", "id"], 1000).is_err());
         assert!(root_argv("/usr/bin/bash", &[] as &[&str], 0).is_err());
+        assert!(root_argv("/usr/bin/flatpak", &["update"], 1000).is_err());
+        let a = sudo_argv("/usr/bin/rm", &["-f", "--", "/x"], 1000, false).unwrap();
+        assert_eq!(
+            a,
+            ["/usr/bin/sudo", "-n", "--", "/usr/bin/rm", "-f", "--", "/x"]
+        );
+        let a = sudo_argv("/usr/bin/rm", &["-f", "--", "/x"], 0, false).unwrap();
+        assert_eq!(a, ["/usr/bin/rm", "-f", "--", "/x"]);
+        assert!(sudo_argv("/bin/sh", &["-c", "id"], 1000, false).is_err());
     }
 
     #[test]

@@ -179,11 +179,16 @@ pub fn foreign() -> HashSet<String> {
 }
 
 pub fn require_unlocked() -> Result<()> {
-    match std::fs::symlink_metadata(LOCK) {
+    require_unlocked_at(Path::new(LOCK))
+}
+
+pub fn require_unlocked_at(lock: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(lock) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e.into()),
         Ok(_) => anyhow::bail!(
-            "package database is locked; finish the active transaction before retrying"
+            "package database is locked: another package manager is using it. Wait for it to finish, then try again.\n  If no package manager is running (for example after a crash or power loss), an administrator can remove the lock with: sudo rm {}",
+            lock.display()
         ),
     }
 }
@@ -335,19 +340,52 @@ pub fn bad_sigs_in(sync_dir: &Path, owner: u32) -> Vec<PathBuf> {
     out
 }
 
-pub fn update(yes: bool) -> Result<()> {
-    let bad = bad_sigs_in(Path::new(SYNC_DB), 0);
-    if !bad.is_empty() {
-        let mut rm = vec!["-f".to_string(), "--".to_string()];
-        for p in &bad {
-            eprintln!(
-                "  removing a corrupt database signature (a mirror error page): {}",
-                p.display()
-            );
-            rm.push(p.to_string_lossy().into_owned());
-        }
-        sys::run_root(RM, &rm)?;
+pub fn clear_bad_sigs(
+    sync_dir: &Path,
+    lock: &Path,
+    owner: u32,
+    authenticate: impl FnOnce() -> Result<()>,
+    remove: impl FnOnce(&[PathBuf]) -> Result<()>,
+) -> Result<Vec<PathBuf>> {
+    require_unlocked_at(lock)?;
+    if bad_sigs_in(sync_dir, owner).is_empty() {
+        return Ok(vec![]);
     }
+    authenticate()?;
+    require_unlocked_at(lock)?;
+    let bad = bad_sigs_in(sync_dir, owner);
+    if !bad.is_empty() {
+        remove(&bad)?;
+    }
+    Ok(bad)
+}
+
+fn remove_sigs(bad: &[PathBuf]) -> Result<()> {
+    let mut rm = vec!["-f".to_string(), "--".to_string()];
+    for p in bad {
+        eprintln!(
+            "  removing a corrupt database signature (a mirror error page): {}",
+            p.display()
+        );
+        rm.push(p.to_string_lossy().into_owned());
+    }
+    if sys::run_root_without_prompt(RM, &rm).is_err() {
+        ui::warn(&format!(
+            "couldn't remove the corrupt signatures, an administrator can remove them with: sudo rm {}",
+            rm[2..].join(" ")
+        ));
+    }
+    Ok(())
+}
+
+pub fn update(yes: bool) -> Result<()> {
+    clear_bad_sigs(
+        Path::new(SYNC_DB),
+        Path::new(LOCK),
+        0,
+        sys::authenticate,
+        remove_sigs,
+    )?;
     let mut args = vec![if stable() { "-Syuu" } else { "-Syu" }];
     if yes {
         args.push("--noconfirm");
@@ -615,6 +653,136 @@ mod tests {
         let bad = bad_sigs_in(&d, me);
         assert_eq!(bad, vec![d.join("core.db.sig")]);
         assert!(bad_sigs_in(&d, me.wrapping_add(1)).is_empty());
+    }
+
+    fn sig_fixture(tag: &str) -> (PathBuf, PathBuf) {
+        let root = fsx::test_dir(tag);
+        let sync = root.join("sync");
+        std::fs::create_dir(&sync).unwrap();
+        for f in ["core.db", "extra.db"] {
+            std::fs::write(sync.join(f), b"db").unwrap();
+        }
+        std::fs::write(sync.join("core.db.sig"), b"<html>502</html>").unwrap();
+        std::fs::write(sync.join("extra.db.sig"), [0x89u8, 0x01]).unwrap();
+        (sync, root.join("db.lck"))
+    }
+
+    #[test]
+    fn existing_lock_is_busy_and_kept() {
+        let (sync, lock) = sig_fixture("lock-held");
+        std::fs::write(&lock, b"").unwrap();
+        let err = clear_bad_sigs(
+            &sync,
+            &lock,
+            sys::euid(),
+            || panic!("asked for a password while the database was locked"),
+            |_| panic!("removed files while the database was locked"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("locked"), "{err}");
+        assert!(err.contains("administrator can remove"), "{err}");
+        assert!(lock.exists());
+        assert!(sync.join("core.db.sig").exists());
+        std::fs::remove_file(&lock).unwrap();
+        std::os::unix::fs::symlink(sync.join("missing"), &lock).unwrap();
+        assert!(require_unlocked_at(&lock).is_err());
+    }
+
+    #[test]
+    fn lock_taken_during_password_prompt_stops_removal() {
+        let (sync, lock) = sig_fixture("lock-race");
+        let err = clear_bad_sigs(
+            &sync,
+            &lock,
+            sys::euid(),
+            || {
+                std::fs::write(&lock, b"client b").unwrap();
+                Ok(())
+            },
+            |_| panic!("removed files while another client held the lock"),
+        );
+        assert!(err.is_err());
+        assert_eq!(std::fs::read(&lock).unwrap(), b"client b");
+        assert!(sync.join("core.db.sig").exists());
+    }
+
+    #[test]
+    fn lock_that_changes_owner_stays_busy() {
+        let (sync, lock) = sig_fixture("lock-owner");
+        std::fs::write(&lock, b"client a").unwrap();
+        assert!(clear_bad_sigs(&sync, &lock, sys::euid(), || Ok(()), |_| Ok(())).is_err());
+        std::fs::remove_file(&lock).unwrap();
+        std::fs::write(&lock, b"client b").unwrap();
+        let removed = std::cell::Cell::new(false);
+        assert!(clear_bad_sigs(
+            &sync,
+            &lock,
+            sys::euid(),
+            || Ok(()),
+            |_| {
+                removed.set(true);
+                Ok(())
+            }
+        )
+        .is_err());
+        assert!(!removed.get());
+        assert_eq!(std::fs::read(&lock).unwrap(), b"client b");
+    }
+
+    #[test]
+    fn signature_fixed_during_password_prompt_is_kept() {
+        let (sync, lock) = sig_fixture("sig-fixed");
+        let got = clear_bad_sigs(
+            &sync,
+            &lock,
+            sys::euid(),
+            || {
+                std::fs::write(sync.join("core.db.sig"), [0x89u8, 0x02]).unwrap();
+                Ok(())
+            },
+            |_| panic!("removed a signature that was no longer corrupt"),
+        )
+        .unwrap();
+        assert!(got.is_empty());
+        assert!(sync.join("core.db.sig").exists());
+    }
+
+    #[test]
+    fn free_database_removes_only_corrupt_sigs_after_auth() {
+        let (sync, lock) = sig_fixture("sig-free");
+        let order = std::cell::RefCell::new(vec![]);
+        let got = clear_bad_sigs(
+            &sync,
+            &lock,
+            sys::euid(),
+            || {
+                order.borrow_mut().push("auth");
+                Ok(())
+            },
+            |paths| {
+                order.borrow_mut().push("remove");
+                for p in paths {
+                    std::fs::remove_file(p).unwrap();
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(got, vec![sync.join("core.db.sig")]);
+        assert_eq!(*order.borrow(), ["auth", "remove"]);
+        assert!(!sync.join("core.db.sig").exists());
+        assert!(sync.join("extra.db.sig").exists());
+        assert!(!lock.exists());
+        let none = clear_bad_sigs(
+            &sync,
+            &lock,
+            sys::euid(),
+            || panic!("asked for a password with nothing to remove"),
+            |_| panic!("nothing to remove"),
+        )
+        .unwrap();
+        assert!(none.is_empty());
     }
 
     #[test]
